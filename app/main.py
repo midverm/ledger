@@ -2,9 +2,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 
+from app.context import build_context
 from app.db import init_db, save_turn
 from app.memories import delete_memory, inspect_memories, process_turn
-from app.models import Identifier, TurnRequest
+from app.models import ContextRequest, Identifier, SearchRequest, TurnRequest
+from app.search import search_memories
 
 
 @asynccontextmanager
@@ -46,3 +48,13 @@ def remove_memory(memory_id: int, user_id: Identifier = Query()):
         return delete_memory(memory_id, user_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.post("/memories/search")
+def search(request: SearchRequest):
+    return search_memories(request)
+
+
+@app.post("/context")
+def context(request: ContextRequest):
+    return build_context(request)

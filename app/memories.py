@@ -15,7 +15,7 @@ from app.db import (
     transaction,
     turn_result,
 )
-from app.models import Comparison, Extraction, timestamp
+from app.models import Comparison, Extraction, Relationship, timestamp
 from app.temporal import current
 
 
@@ -86,57 +86,47 @@ def candidate_memories(memory, vector, pool, links):
     return list(selected.values())
 
 
+def _normalize_quote(quote, content):
+    if quote in content:
+        return quote
+    for left, right in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")):
+        if len(quote) >= 2 and quote[0] == left and quote[-1] == right:
+            inner = quote[1:-1]
+            if inner in content:
+                return inner
+    return quote
+
+
 def validate_fact(memory, message):
-    if memory.evidence not in message["content"]:
+    content = message["content"]
+    memory.evidence = _normalize_quote(memory.evidence, content)
+    if memory.evidence not in content:
         raise ValueError("Fact evidence must quote the original user message")
     for key in ("valid_from", "valid_to", "event_at", "expires_at"):
         value = getattr(memory, key)
         quote = memory.time_evidence.get(key)
-        if value is not None and (not quote or quote not in message["content"]):
+        if quote:
+            quote = _normalize_quote(quote, content)
+            memory.time_evidence[key] = quote
+        if value is not None and (not quote or quote not in content):
             raise ValueError("Every temporal boundary requires an original source quote")
         if quote and value is None:
             raise ValueError("Time evidence must correspond to a supplied boundary")
 
 
-def compare_fact(memory, message, candidates):
-    if not candidates:
-        return []
-    result = llm.complete(
-        Comparison,
-        "Classify EVERY candidate ID exactly once. NEW/UNRELATED: independent information; DUPLICATE: same fact, "
-        "same real-world period/event; UPDATES: evidenced real-world transition; CORRECTS: explicit correction "
-        "of an incorrect claim; EXTENDS: compatible addition; CONTRADICTS: unresolved conflict. "
-        "Do not assume one value per attribute: two jobs can coexist. A newly imported old document must "
-        "not replace current knowledge. For transitions/corrections cite an exact quote from the new user "
-        "message. transition_at must be an explicitly supported real-world time, otherwise null. "
-        "Respect the extracted change_intent: a transition preserves earlier truth, while only an "
-        "explicit correction retracts it. UPDATES and CORRECTS require the same subject and attribute. "
-        "Event details with a different attribute may EXTEND a state, but do not version that state. "
-        "Do not retract an explicit user fact because of an inference. Never confuse recorded_at with valid time.",
-        {
-            "new": memory.model_dump(mode="json"),
-            "source": message["content"],
-            "source_at": message["source_at"],
-            "recorded_at": message["created_at"],
-            "existing": [public_memory(row) for row in candidates],
-        },
-    )
+def _validate_comparison(memory, message, candidates, result):
     by_id = {row["id"]: row for row in candidates}
     ids = [decision.memory_id for decision in result.relationships]
     if len(ids) != len(set(ids)) or set(ids) != set(by_id):
         raise ValueError("Comparison must return exactly one decision per candidate ID")
     versions = []
+    canonical_pair = None
     for decision in result.relationships:
         target = by_id[decision.memory_id]
         if decision.relation in ("UPDATES", "CORRECTS"):
             if memory.change_intent == "new":
                 raise ValueError("An independent assertion cannot change or retract a prior claim")
             decision.relation = "UPDATES" if memory.change_intent == "transition" else "CORRECTS"
-            if (
-                memory.subject.casefold() != target["subject"].casefold()
-                or memory.attribute.casefold() != target["attribute"].casefold()
-            ):
-                raise ValueError("Versions must describe the same entity and attribute")
             if not decision.evidence or decision.evidence not in message["content"]:
                 raise ValueError("Changes and corrections need an exact original source quote")
             if target["is_inference"]:
@@ -165,12 +155,16 @@ def compare_fact(memory, message, candidates):
             if transition and target["valid_from"] and transition <= target["valid_from"]:
                 raise ValueError("A transition cannot end a fact before it started")
             versions.append(decision)
+            pair = (target["subject"], target["attribute"])
+            if canonical_pair is not None and tuple(
+                value.casefold() for value in canonical_pair
+            ) != tuple(value.casefold() for value in pair):
+                raise ValueError("Versions must describe the same entity and attribute")
+            canonical_pair = pair
         elif decision.transition_at is not None:
             raise ValueError("Only transitions may specify transition_at")
         if decision.relation == "DUPLICATE":
             fields = (
-                "subject",
-                "attribute",
                 "valid_from",
                 "valid_to",
                 "event_at",
@@ -184,20 +178,96 @@ def compare_fact(memory, message, candidates):
                     if field.endswith("_at") or field in ("valid_from", "valid_to")
                     else incoming[field]
                 )
-                if field in ("subject", "attribute"):
-                    if value.casefold() != target[field].casefold():
-                        raise ValueError("Duplicates must describe the same entity and attribute")
-                elif value != target[field]:
+                if value != target[field]:
                     raise ValueError("Duplicates must preserve temporal identity")
             if target["truth_state"] != "supported" or target["is_inference"]:
                 raise ValueError("A repeated claim cannot restore invalid or inferred evidence")
+            pair = (target["subject"], target["attribute"])
+            if canonical_pair is not None and tuple(
+                value.casefold() for value in canonical_pair
+            ) != tuple(value.casefold() for value in pair):
+                raise ValueError("Duplicates must describe the same entity and attribute")
+            canonical_pair = pair
     if len(versions) > 1:
         raise ValueError("One new fact cannot have multiple previous versions")
     if any(d.relation == "DUPLICATE" for d in result.relationships) and any(
         d.relation not in ("DUPLICATE", "NEW", "UNRELATED", "EXTENDS") for d in result.relationships
     ):
         raise ValueError("Duplicate decision conflicts with a temporal or truth change")
+    if canonical_pair is not None:
+        # The stored pair is the canonical name for the slot; the extracted
+        # pair is only a proposal, so alignment is applied only once the
+        # whole comparison has passed validation.
+        memory.subject, memory.attribute = canonical_pair
     return result.relationships
+
+
+def _can_classify_as_new(memory, candidates, result, vector=None):
+    """Allow NEW fallback only for independent assertions that cannot duplicate existing facts."""
+    if result is None or memory.change_intent != "new":
+        return False
+    new_key = fact_key(memory.fact)
+    for target in candidates:
+        if target["truth_state"] == "retracted" or target["is_inference"]:
+            continue
+        if fact_key(target["fact"]) == new_key:
+            return False
+        if vector is not None and target.get("embedding") is not None:
+            similarity = float(embeddings.load_vector(target["embedding"]) @ vector)
+            if similarity >= 0.75:
+                return False
+    return True
+
+
+def compare_fact(memory, message, candidates, vector=None):
+    if not candidates:
+        return []
+    instruction = (
+        "Classify EVERY candidate ID exactly once. NEW/UNRELATED: independent information; DUPLICATE: exact "
+        "same fact/claim and same real-world period/event (two different values for the same subject and "
+        "attribute, such as different employers, are NEW/UNRELATED, never DUPLICATE); UPDATES: evidenced "
+        "real-world transition; CORRECTS: explicit correction of an incorrect claim; EXTENDS: compatible "
+        "addition; CONTRADICTS: unresolved conflict. Never combine DUPLICATE with UPDATES, CORRECTS, or "
+        "CONTRADICTS for the same extraction. "
+        "Do not assume one value per attribute: two jobs can coexist. A newly imported old document must "
+        "not replace current knowledge. For transitions/corrections cite an exact quote from the new user "
+        "message. transition_at must be an explicitly supported real-world time, otherwise null. "
+        "Respect the extracted change_intent: a transition preserves earlier truth, while only an "
+        "explicit correction retracts it. If change_intent is 'new', never return UPDATES or CORRECTS. "
+        "UPDATES and CORRECTS version the target memory's subject and attribute slot. "
+        "Event details with a different attribute may EXTEND a state, but do not version that state. "
+        "Do not retract an explicit user fact because of an inference. Never confuse recorded_at with valid time."
+    )
+    data = {
+        "new": memory.model_dump(mode="json"),
+        "source": message["content"],
+        "source_at": message["source_at"],
+        "recorded_at": message["created_at"],
+        "existing": [public_memory(row) for row in candidates],
+    }
+    for attempt in range(2):
+        result = None
+        try:
+            result = llm.complete(Comparison, instruction, data)
+            return _validate_comparison(memory, message, candidates, result)
+        except ValueError as error:
+            if attempt:
+                if _can_classify_as_new(memory, candidates, result, vector=vector):
+                    return [
+                        Relationship(memory_id=row["id"], relation="NEW")
+                        for row in candidates
+                    ]
+                raise
+            data = data | {
+                "validation_error": str(error),
+                "previous_comparison": result.model_dump(mode="json") if result else None,
+            }
+            instruction += (
+                " Your previous comparison failed validation. Re-classify EVERY candidate ID and fix "
+                "the reported error. Never combine DUPLICATE with UPDATES, CORRECTS, or CONTRADICTS. "
+                "Different values for the same attribute (such as another employer) are NEW or UNRELATED, "
+                "not DUPLICATE. If change_intent is 'new', never return UPDATES or CORRECTS."
+            )
 
 
 def extract_memories(user_message, assistant_message, pool, recent):
@@ -208,10 +278,11 @@ def extract_memories(user_message, assistant_message, pool, recent):
         "Set change_intent from the ORIGINAL USER SOURCE: transition for a real-world change where "
         "the earlier state was true, correction only when the user explicitly says a prior claim "
         "was wrong or never true, otherwise new. A new current value is not itself a correction. "
-        "For a state transition, extract the resulting state using the existing attribute name. "
+        "For any state transition or correction, extract the resulting state using the matching existing "
+        "subject and attribute from entity_attributes rather than inventing a new subject or attribute name. "
         "Avoid extracting both a redundant migration fact and its resulting state; retain a separate "
         "event only when it has independently useful details such as an explicit event date. "
-        "Every fact needs a verbatim, contiguous evidence quote copied from user_message. Preserve "
+        "Every fact needs a verbatim, contiguous evidence quote copied from user_message (do not wrap it in extra quotation marks). Preserve "
         "original casing, typos and punctuation in evidence, even when normalizing the fact text. "
         "Include valid_from/valid_to/event_at/expires_at only when "
         "supported by explicit date evidence; supply the corresponding exact quote in time_evidence. "
@@ -231,6 +302,9 @@ def extract_memories(user_message, assistant_message, pool, recent):
         "conversation": recent,
         "entities": sorted({row["subject"] for row in pool}),
         "attributes": sorted({row["attribute"] for row in pool}),
+        "entity_attributes": sorted(
+            {f"{row['subject']}::{row['attribute']}" for row in pool}
+        ),
     }
     for attempt in range(2):
         extracted = None
@@ -289,7 +363,7 @@ def prepare_memories(user_message, assistant_message):
     prepared = []
     for index, (memory, vector) in enumerate(zip(extracted.memories, vectors, strict=True)):
         candidates = candidate_memories(memory, vector, pool, links)
-        decisions = compare_fact(memory, user_message, candidates)
+        decisions = compare_fact(memory, user_message, candidates, vector=vector)
         duplicate = next((d.memory_id for d in decisions if d.relation == "DUPLICATE"), None)
         item = {
             "temporary_id": -(index + 1),

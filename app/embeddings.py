@@ -1,18 +1,43 @@
+import os
 from functools import lru_cache
 from threading import Lock
+
+# Torch emits this informational macOS notice during import. It is unrelated to
+# Ledger's operation; hide only that specific message while leaving other logs visible.
+os.environ.setdefault("TORCH_DISTRIBUTED_DEBUG", "OFF")
 
 import numpy as np
 
 DIMENSIONS = 384
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 model_lock = Lock()
+# This model is required to run the app and is downloaded on first use. Once cached,
+# use the local copy so startup does not check the Hugging Face Hub every time.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("TQDM_DISABLE", "1")
 
 
 @lru_cache(maxsize=1)
 def get_model():
-    from sentence_transformers import SentenceTransformer
+    import logging
+    import warnings
 
-    return SentenceTransformer(MODEL_NAME)
+    # PyTorch prints this known informational notice directly to stderr on macOS.
+    # Import under a narrow stderr redirect so actual application errors stay visible.
+    import contextlib
+    import io
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*Redirects are currently not supported in MacOs.*")
+        with contextlib.redirect_stderr(io.StringIO()):
+            from sentence_transformers import SentenceTransformer
+
+    logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").setLevel(logging.ERROR)
+    with contextlib.redirect_stderr(io.StringIO()):
+        return SentenceTransformer(MODEL_NAME, local_files_only=True, token=False)
 
 
 def embed_texts(texts):

@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
 from app.context import build_context
 from app.db import init_db, save_turn
@@ -67,6 +69,16 @@ def context(request: ContextRequest):
 @app.get("/memories/{user_id}")
 def memories(user_id: Identifier, include_history: bool = False, include_retracted: bool = False):
     return inspect_memories(user_id, include_history, include_retracted)
+
+
+@app.get("/graph", response_class=HTMLResponse)
+def memory_graph_page():
+    return HTMLResponse((Path(__file__).parent / "graph.html").read_text())
+
+
+@app.get("/api/graph/{user_id}")
+def memory_graph(user_id: Identifier):
+    return inspect_memories(user_id, include_history=True, include_retracted=True)
 
 
 @app.delete("/memories/{memory_id}")
